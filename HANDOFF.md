@@ -271,6 +271,8 @@ bash test/run_tests.sh
 5. 人机模式仅支持"语音控制玩家方"；机机对战（EvE）禁用语音。
 6. **无 TTS 语音播报**（有意为之：避免播报声被自己的 VAD 听到形成自激循环）。纯视觉通道。
 7. **无"辅助等级"设置**：静音门限、窗口时长、是否总是确认等目前写死在 `js/asr.js` 顶部常量里，照护者无法在界面上调。
+8. **`server.py` 的 `_post_json` 用 `parsed.path` 发请求**：query string 会被静默丢弃。当前 `DASHSCOPE_NATIVE_URL` 没有查询参数所以**现在没问题**，但若将来该 URL 带上 query（如版本参数），必须改成 `parsed.path + ("?" + parsed.query if parsed.query else "")`。
+9. **`http.client` 直连不走系统代理**：与 `urllib.request`（自动读 `getproxies()`）不同，`HTTPSConnection` 不经代理。国内直连百炼没问题；但若部署在必须走代理的环境（如企业内网），需要自行加 `set_tunnel` / proxy 逻辑。`import ssl` 的要求不变。
 
 ### 建议的后续方向
 - **A. 模糊纠错 + 候选列表**（优先级最高）：棋谱词表 + 编辑距离/混淆集；有歧义时给 2–3 个候选让用户选，而不是报错。新增 `js/fuzzy.js`，保持零依赖。
@@ -279,6 +281,8 @@ bash test/run_tests.sh
 - **D. 升级 VAD**：ScriptProcessor → AudioWorklet。
 - **E. 热词增强**：百炼支持 vocabulary 热词列表，可显著提升棋谱识别率。
 - **F. 对局回放**：history 已有（含 ucci/捕获），可做棋谱导出 + 复盘 UI。
+
+> A + B 是本项目的核心竞争力所在（无障碍语音下棋）。C/D/E/F 是锦上添花，建议放在 A+B 之后。
 
 ---
 
@@ -296,11 +300,15 @@ bash test/run_tests.sh
 
 ## 9. 当前验证状态
 
+> 验证基准：`7340de5`（含 `server.py` 改用 `http.client` 直连百炼的清理）。
+> 该改动**不在单元测试覆盖范围内**（服务器测试只测静态服务 + COOP/COEP，不走 ASR 代理），
+> 因此拉取后用真实中文语音重新打通了一遍全链路。
+
 | 项目 | 状态 |
 |---|---|
 | 本地服务 (6324) | ✅ HTTP 200，COOP/COEP 头正确；`server.py` 测试 13/13 |
 | `start.bat` 一键启动 | ✅ 无 cmd 解析错误，正确识别解释器 / Key / SSL |
-| 语音 ASR 端到端（真实中文语音） | ✅ 合成"炮二平五"经 `/api/asr` 识别完全正确 |
+| 语音 ASR 端到端（真实中文语音） | ✅ 合成"炮二平五"经 `/api/asr` 识别完全正确，`http.client` 路径复核通过 |
 | 记谱解析 | ✅ 26/26 |
 | 规则引擎 / UCCI | ✅ 12/12、11/11 |
 | 语音状态机 / VAD | ✅ 48/48 |
@@ -310,6 +318,15 @@ bash test/run_tests.sh
 | Python | ✅ 3.8.8（Anaconda，SSL 已修复） |
 
 **上手第一步**：`start.bat` → 开始 → 人机对战 → 开启语音 → 按空格 → 说"炮二平五" → 空格确认 → 再跑一遍 `test\run_tests.bat`。
+
+### 近端 review 结论（`7340de5`，供后续接手者参考）
+
+`_post_json` 从 `urllib.request` 改为 `http.client` 直连，**复核通过**，但有两个非阻塞的注意点（已记入第 7 节限制 8/9）：
+
+1. **`parsed.path` 会丢弃 query string**。当前 URL 无查询参数，暂无影响；改 `DASHSCOPE_NATIVE_URL` 时务必一并拼上 `parsed.query`。
+2. **`http.client` 不走系统代理**（`urllib.request` 会自动读 `getproxies()`）。国内直连百炼没问题；若将来要在必须走代理的环境跑，需要补 `set_tunnel` 逻辑。
+
+另：删除 `ForkingMixIn` 的 `try/except ImportError` 防御**是安全的**——已实测 `socketserver.py` 对 `ForkingMixIn` 的守卫就是 `if hasattr(os, "fork"):`，与本项目 `FORKING_SUPPORTED` 的探测条件同源，二者必然共存。
 
 ### 已修复的历史坑（勿重犯）
 
