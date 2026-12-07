@@ -10,6 +10,7 @@
 
 var wasmModule = null;
 var searchPending = null;
+var currentSearchId = 0;   // 当前正在执行的搜索代次（主线程传入），用于让主线程丢弃过期结果
 
 // 使用 Emscripten 工厂模式异步初始化象眼 WASM 模块
 try {
@@ -36,10 +37,24 @@ try {
       }
     }).catch(function (err) {
       console.error('象眼 WASM 模块实例化失败:', err);
+      // 必须上报主线程：否则界面会永远停在"AI 正在思考中"，玩家无从判断发生了什么
+      self.postMessage({
+        type: 'ERROR',
+        error: 'WASM 实例化失败: ' + ((err && err.message) ? err.message : String(err))
+      });
+    });
+  } else {
+    self.postMessage({
+      type: 'ERROR',
+      error: 'eleeye.js 未导出 createEleeyeModule（胶水代码与 WASM 不匹配）'
     });
   }
 } catch (e) {
   console.error('加载 eleeye.js 胶水代码失败:', e);
+  self.postMessage({
+    type: 'ERROR',
+    error: '加载 eleeye.js 失败: ' + ((e && e.message) ? e.message : String(e))
+  });
 }
 
 self.onmessage = function (e) {
@@ -53,6 +68,9 @@ self.onmessage = function (e) {
   } else if (type === 'SEARCH') {
     const fen = data.fen;
     const movetime = data.movetime || 5000;
+    // 引擎的 execute_ucci_command 是同步阻塞的：搜索期间无法响应 stop，
+    // 因此用代次 id 让主线程识别并丢弃过期结果。
+    currentSearchId = (typeof data.id === 'number') ? data.id : 0;
 
     if (!wasmModule) {
       searchPending = { fen: fen, movetime: movetime };
@@ -106,14 +124,17 @@ function handleEngineStdoutLine(line) {
 
       self.postMessage({
         type: 'INFO',
-        info: info
+        info: info,
+        id: currentSearchId
       });
     }
   }
-  // 2. 解析引擎最终决策 bestmove 消息
-  else if (line.startsWith('bestmove')) {
+  // 2. 解析引擎最终决策 bestmove / nobestmove 消息
+  //    nobestmove 出现在和棋、重复局面或无合法着法时；若不通知主线程，
+  //    界面会永久停在"AI 正在思考中"。
+  else if (line.startsWith('bestmove') || line.startsWith('nobestmove')) {
     const parts = line.split(/\s+/);
-    const bestMove = parts[1];
+    const bestMove = line.startsWith('bestmove') ? (parts[1] || null) : null;
     if (!currentSearchStats) {
       currentSearchStats = { depth: '-', nodes: '-', nps: '-', time: '-', score: null };
     }
@@ -123,7 +144,8 @@ function handleEngineStdoutLine(line) {
     self.postMessage({
       type: 'BEST_MOVE',
       move: bestMove,
-      info: currentSearchStats
+      info: currentSearchStats,
+      id: currentSearchId
     });
     currentSearchStats = null;
     maxSearchDepth = 0;

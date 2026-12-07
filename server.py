@@ -40,6 +40,14 @@ DASHSCOPE_ENV_KEY = "DASHSCOPE_API_KEY"
 # DashScope 原生同步端点（qwen-audio-3.1-asr-flash / fun-asr-flash 等）
 DASHSCOPE_NATIVE_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 
+# ============ /api/asr 安全守卫 ============
+# 语音代理持有 API Key，必须防止第三方网页借本机服务消耗额度：
+#   - 浏览器对 text/plain 等"简单请求"不发预检，服务端不校验就会照单全收；
+#   - --host 0.0.0.0 时局域网设备也能直接调用。
+MAX_ASR_BODY_BYTES = 4 * 1024 * 1024   # 单次语音请求体上限（12s/16kHz/16bit ≈ 0.5MB，Base64 后 < 1MB）
+ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+SMALL_BODY_DRAIN_LIMIT = 64 * 1024     # 早退前最多读掉这么多已到达的请求体，避免客户端收不到响应
+
 # ============ 并发模型：跨平台适配 ============
 # 多进程并发（fork）仅在 POSIX 平台可用，Windows 没有 os.fork()。
 # 因此这里按能力探测动态定义 ForkingHTTPServer；Windows 上自动回退到多线程并发。
@@ -68,10 +76,85 @@ class MultiProcessStaticHandler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
+    # ---------------- 静态资源暴露面 ----------------
+    def send_head(self):
+        """拒绝暴露 .git（--host 非本机时避免仓库历史泄露）"""
+        raw_path = urllib.parse.unquote(self.path.split("?", 1)[0])
+        if any(seg == ".git" or seg.startswith(".git.") for seg in raw_path.split("/") if seg):
+            self.send_error(403, "Forbidden")
+            return None
+        return super().send_head()
+
+    def list_directory(self, path):
+        """关闭目录列表：否则整个仓库（含 third-party 源码）可被浏览"""
+        self.send_error(403, "Directory listing is disabled")
+        return None
+
     # ---------------- ASR 语音识别代理 ----------------
+    @staticmethod
+    def _host_name(raw: str) -> str:
+        """从 Host / Origin 里取出主机名（兼容 IPv6 与端口）"""
+        host = (raw or "").strip()
+        if host.startswith("["):
+            return host[1:].split("]", 1)[0].lower()
+        if ":" in host:
+            return host.rsplit(":", 1)[0].lower()
+        return host.lower()
+
+    def _is_local_request(self) -> bool:
+        """只允许本机发起的 /api/asr 调用"""
+        bind_host = (self.server.server_address[0] or "").lower()
+        allowed = set(ALLOWED_LOCAL_HOSTS) | {bind_host}
+
+        host_header = self._host_name(self.headers.get("Host", ""))
+        if host_header and host_header not in allowed:
+            return False
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True   # 非浏览器客户端（curl / 单元测试）不带 Origin
+        parsed = urllib.parse.urlparse(origin)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        return self._host_name(parsed.hostname or "") in allowed
+
+    def _drain_small_body(self) -> None:
+        """早退前把已到达的小请求体读掉，避免客户端因连接重置读不到响应"""
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            return
+        if 0 < length <= SMALL_BODY_DRAIN_LIMIT:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
+
     def do_POST(self) -> None:
         if self.path.split("?", 1)[0] != "/api/asr":
             self._send_json(404, {"ok": False, "error": "未知接口"})
+            return
+
+        # 1) 来源守卫：第三方网页可用 text/plain 简单请求绕过预检，服务端必须自己校验
+        if not self._is_local_request():
+            self._drain_small_body()
+            self._send_json(403, {"ok": False, "error": "拒绝非本机来源的请求"})
+            return
+
+        # 2) 只接受 JSON
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._drain_small_body()
+            self._send_json(415, {"ok": False, "error": "Content-Type 必须为 application/json"})
+            return
+
+        # 3) 先看长度再读 body：超大请求体直接拒绝，不读进内存
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            length = -1
+        if length < 0 or length > MAX_ASR_BODY_BYTES:
+            self._send_json(413, {"ok": False, "error": f"请求体长度非法或超过上限 {MAX_ASR_BODY_BYTES} 字节"})
             return
 
         if not self.asr_api_key:
@@ -82,7 +165,6 @@ class MultiProcessStaticHandler(SimpleHTTPRequestHandler):
             return
 
         try:
-            length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(length) if length > 0 else b""
             payload = json.loads(raw.decode("utf-8") or "{}")
             audio_b64 = payload.get("audio_base64", "")
@@ -134,10 +216,12 @@ class MultiProcessStaticHandler(SimpleHTTPRequestHandler):
             raise RuntimeError(f"拒绝访问非 https 地址: {url}")
 
         conn = http.client.HTTPSConnection(parsed.netloc, timeout=30)
+        # parsed.path 不含 query string：URL 带查询参数时必须拼回去，否则会被静默丢弃
+        target = parsed.path + ("?" + parsed.query if parsed.query else "")
         try:
             conn.request(
                 "POST",
-                parsed.path,
+                target,
                 body=json.dumps(body).encode("utf-8"),
                 headers={
                     "Authorization": f"Bearer {self.asr_api_key}",

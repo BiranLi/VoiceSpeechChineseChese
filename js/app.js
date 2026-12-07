@@ -21,22 +21,79 @@ document.addEventListener('DOMContentLoaded', function () {
   let latestInfo = null;
   let lastMove = null;
   let gamePaused = false; // 对局暂停标志：阻止走子与 AI 搜索，丢弃在算结果
+  let gameActive = false; // 对局是否进行中：结束或终局后必须停掉 AI 与一切落子
+  let searchSeq = 0;      // 搜索代次：每次发起搜索 +1，用于识别并丢弃过期的引擎结果
+  let engineError = null; // 引擎不可用原因（worker 加载失败 / WASM 实例化失败 / 无法创建 Worker）
+  let engineWatchdog = null; // 就绪看门狗定时器
+  const ENGINE_READY_TIMEOUT_MS = 15000; // 引擎启动看门狗：此时间内没收到 worker 任何响应即判失败
+
+  function clearEngineWatchdog() {
+    if (engineWatchdog !== null) {
+      clearTimeout(engineWatchdog);
+      engineWatchdog = null;
+    }
+  }
+
+  // 引擎不可用必须让玩家看见：否则界面会永远停在"AI 正在思考中"。
+  function reportEngineError(reason) {
+    clearEngineWatchdog();
+    engineError = reason || '未知错误';
+    console.error('AI 引擎不可用:', engineError);
+    updateAiCurrentStatus(`⚠️ AI 引擎加载失败：${engineError}。请刷新页面重试，或检查 js/worker/ 下的 eleeye.js 与 eleeye.wasm 是否完整。`);
+  }
+
+  // 就绪看门狗：worker 脚本加载成功但始终不响应（例如 importScripts 挂起）时，
+  // 没有 error 事件可接，只能靠超时兜底。
+  function armEngineWatchdog() {
+    clearEngineWatchdog();
+    engineWatchdog = setTimeout(function () {
+      engineWatchdog = null;
+      if (engineError) return; // 已经报过更具体的原因，不要覆盖
+      reportEngineError(`引擎启动超时（${ENGINE_READY_TIMEOUT_MS / 1000} 秒内未收到 READY）`);
+    }, ENGINE_READY_TIMEOUT_MS);
+  }
 
   // 初始化 ElephantEye Worker 算力桥接
   try {
     worker = new Worker('./js/worker/eleeye.worker.js');
     worker.postMessage({ type: 'INIT' });
+    armEngineWatchdog();   // 兜底：worker 活着但始终不响应时也要报错
+
+    // Worker 脚本本身加载失败（404 / MIME / 语法错误）不会抛异常，只派发 error 事件；
+    // 不接这个事件就会静默卡在"AI 正在思考中"。
+    worker.onerror = function (e) {
+      const reason = (e && (e.message || e.filename)) ? (e.message || e.filename) : 'Worker 脚本加载失败';
+      reportEngineError(reason);
+    };
 
     worker.onmessage = function (e) {
       const data = e.data || {};
+      // 收到 worker 的任何消息（READY / INFO / BEST_MOVE / ERROR）即证明引擎已响应，
+      // 看门狗不必再等；否则引擎正常工作却因为 READY 丢失被误判为超时。
+      clearEngineWatchdog();
+      if (data.type === 'READY') {
+        // 引擎迟到就绪（慢机器上可能先被看门狗判超时）：清除超时结论，避免永久锁死
+        if (engineError && /超时/.test(engineError)) {
+          engineError = null;
+          updateAiCurrentStatus('AI 引擎已就绪。');
+        }
+        return;
+      }
       if (data.type === 'INFO') {
+        if (data.id !== undefined && data.id !== searchSeq) return; // 过期搜索的进度
         latestInfo = data.info;
         if (latestInfo) {
           updateAiCurrentStatus(`AI Alpha-Beta 剪枝搜寻中... (深度: ${latestInfo.depth || '-'})`);
         }
       } else if (data.type === 'BEST_MOVE') {
-        handleAiBestMove(data.move, latestInfo);
+        if (data.id !== undefined && data.id !== searchSeq) return; // 过期搜索的结果直接丢弃
+        // 优先用 worker 聚合好的统计（含本轮最大深度与收尾行缺失的字段），
+        // 退而求其次才用最后一条 info 行。
+        handleAiBestMove(data.move, data.info || latestInfo);
         latestInfo = null;
+      } else if (data.type === 'ERROR') {
+        // worker 内部加载/实例化 WASM 失败时主动上报，避免主线程永远等不到 READY
+        reportEngineError(data.error || '引擎初始化失败');
       }
     };
   } catch (err) {
@@ -45,6 +102,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   // 全局终局胜负判定
   function triggerGameOver(winnerText) {
+    gameActive = false; // 终局后停掉 AI 与一切落子，避免迟到结果继续改盘面
     updateAiCurrentStatus(`对局结束！${winnerText}`);
     const summaryEl = document.getElementById('game-summary');
     const summaryText = document.getElementById('game-summary-text');
@@ -107,7 +165,14 @@ document.addEventListener('DOMContentLoaded', function () {
 
   // 处理 AI 最佳落子
   function handleAiBestMove(ucciMove, info) {
-    if (gamePaused) return; // 暂停期间丢弃 AI 搜索结果
+    if (!gameActive || gamePaused) return; // 结束/终局/暂停期间丢弃 AI 搜索结果
+
+    if (!ucciMove) {
+      // 引擎无着可走（和棋 / 重复局面 / 无合法着法）：必须结束对局，
+      // 否则界面会永久停在"AI 正在思考中"。
+      triggerGameOver('和棋！(重复局面或无着可走)');
+      return;
+    }
 
     const sq = game.ucciToSq(ucciMove);
     if (!sq) return;
@@ -169,6 +234,7 @@ document.addEventListener('DOMContentLoaded', function () {
     moveCount = 0;
     lastMove = null;
     gamePaused = false; // 新对局复位暂停状态
+    gameActive = true;  // 新对局开始：允许落子与 AI 搜索
 
     game = new Xiangqi();
     window.gameInstance = game;
@@ -196,7 +262,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   // 处理人类玩家落子
   function handleHumanMove(from, to) {
-    if (gamePaused) return; // 暂停期间禁止落子
+    if (!gameActive || gamePaused) return; // 结束/终局/暂停期间禁止落子
     if (gameMode === 'eve') {
       // 机机对战模式下禁止人类手动操控
       return;
@@ -228,16 +294,26 @@ document.addEventListener('DOMContentLoaded', function () {
 
   // 触发象眼 AI 思考
   function triggerAiThink() {
-    if (gamePaused) return; // 暂停期间不发起新的搜索
+    if (!gameActive || gamePaused) return; // 结束/终局/暂停期间不发起新的搜索
+
+    if (engineError) {
+      updateAiCurrentStatus(`⚠️ AI 引擎不可用：${engineError}。无法继续对局，请刷新页面重试。`);
+      return;
+    }
+    if (!worker) {
+      reportEngineError('Web Worker 无法创建（浏览器不支持或被拦截）');
+      return;
+    }
 
     const currentFen = game.fen();
-    if (worker) {
-      worker.postMessage({
-        type: 'SEARCH',
-        fen: currentFen,
-        movetime: 5000
-      });
-    }
+    searchSeq += 1;   // 新一代次：此前在途的搜索结果一律作废
+    latestInfo = null;
+    worker.postMessage({
+      type: 'SEARCH',
+      fen: currentFen,
+      movetime: 5000,
+      id: searchSeq
+    });
   }
 
   // 动态向右侧侧边栏表格追加真实数据行 (绝不填充 Mock 数据)
@@ -327,7 +403,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   // 暂停 / 继续
   function togglePause() {
-    if (!game) return;
+    if (!game || !gameActive) return;
     gamePaused = !gamePaused;
     updatePauseBtnLabel(gamePaused);
 
@@ -348,7 +424,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   // 悔棋：人机模式轮到玩家时撤两步（AI 一步 + 玩家一步），否则撤一步；双人模式撤一步
   function handleUndo() {
-    if (!game || game.history.length === 0 || gameMode === 'eve') return;
+    if (!game || !gameActive || game.history.length === 0 || gameMode === 'eve') return;
 
     let steps = 1;
     if (gameMode === 'pve' && game.turn === playerSide && game.history.length >= 2) {
@@ -373,6 +449,7 @@ document.addEventListener('DOMContentLoaded', function () {
     // 彻底关闭语音：释放麦克风、清空候选、隐藏浮层
     stopVoiceMode();
 
+    gameActive = false; // 结束对局：AI 与一切落子立即停摆（含机机对战的自动循环）
     gamePaused = false;
     updatePauseBtnLabel(false);
     setControlsEnabled(false);
@@ -394,9 +471,22 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }
 
-  if (pauseBtn) pauseBtn.addEventListener('click', togglePause);
-  if (undoBtn) undoBtn.addEventListener('click', handleUndo);
-  if (stopBtn) stopBtn.addEventListener('click', handleStop);
+  // 事件目标是否是可聚焦控件（按钮 / 链接 / 输入框等）
+  function isInteractiveTarget(target) {
+    if (!target || typeof target.closest !== 'function') return false;
+    return !!target.closest('button, a, input, select, textarea, [role="button"]');
+  }
+
+  // 鼠标点击控制按钮后把焦点还给页面：否则焦点留在按钮上，
+  // 空格会被按钮吃掉，语音热键就失效了。
+  // 键盘激活（e.detail === 0）保留焦点，不破坏键盘可达性。
+  function blurIfPointer(e, el) {
+    if (e && e.detail > 0 && el && typeof el.blur === 'function') el.blur();
+  }
+
+  if (pauseBtn) pauseBtn.addEventListener('click', function (e) { blurIfPointer(e, pauseBtn); togglePause(); });
+  if (undoBtn) undoBtn.addEventListener('click', function (e) { blurIfPointer(e, undoBtn); handleUndo(); });
+  if (stopBtn) stopBtn.addEventListener('click', function (e) { blurIfPointer(e, stopBtn); handleStop(); });
 
   // ==========================================================================
   // 语音控制下棋 —— 分回合 · 限时窗口 · 两段确认
@@ -427,14 +517,30 @@ document.addEventListener('DOMContentLoaded', function () {
       .toLowerCase();
   }
 
-  // 判断文本是否命中某个命令词集合
+  // 判断文本是否命中某个命令词集合：只认"整句相等"或"整句以命令词开头"。
+  // 不再用"包含"匹配 —— 口语里夹带的语气词会把整句棋步吞掉。
   function matchCommand(text, words) {
     const s = normalizeSpeech(text);
     if (!s) return false;
     for (let i = 0; i < words.length; i++) {
-      if (s === words[i] || s.indexOf(words[i]) === 0 || s.indexOf(words[i]) >= 0) return true;
+      if (s === words[i] || s.indexOf(words[i]) === 0) return true;
     }
     return false;
+  }
+
+  // 剥离口语语气词与命令词，剩下的才拿去当棋谱解析。
+  // 例："好，炮二平五" / "走炮二平五" / "不是炮二平五" → "炮二平五"
+  // 命令词与记谱用字（帅将士仕相象马车炮兵卒 + 一~九 + 进退平前后）无交集，剥离不会破坏棋谱。
+  const ALL_CMD_WORDS = []
+    .concat(CMD.accept, CMD.cancel, CMD.undo, CMD.mute)
+    .sort(function (a, b) { return b.length - a.length; }); // 长词优先，避免 "不对" 被拆成 "不"+"对"
+
+  function stripCommandWords(text) {
+    let s = normalizeSpeech(text);
+    for (let i = 0; i < ALL_CMD_WORDS.length; i++) {
+      s = s.split(ALL_CMD_WORDS[i]).join('');
+    }
+    return s;
   }
 
   // 棋盘格子 -> 人类可读坐标（红方视角：列 a-i，行 1-10）
@@ -501,6 +607,7 @@ document.addEventListener('DOMContentLoaded', function () {
   // 取代旧版在每个错误分支里无条件调用 maybeAutoListen() 的做法。
   function armVoiceTurn() {
     if (!voiceEnabled || !chessVoice) return;
+    if (!gameActive) return;
     if (gameMode !== 'pve') return;
     if (gamePaused) return;
     if (game.turn !== playerSide) return;  // 轮到 AI，不收音
@@ -510,8 +617,21 @@ document.addEventListener('DOMContentLoaded', function () {
   // 语音回合的唯一裁决入口：可能是棋步，也可能是命令词
   function handleVoiceCommand(text) {
     if (!text) return;
+    // 语音已关闭：迟到的识别结果一律作废，不得复活确认卡片与浮层
+    if (!voiceEnabled) return;
 
-    // 1) 先判命令词（聆听态下玩家可能想取消/悔棋/闭嘴）
+    // 1) 先当棋步：剥离语气词/命令词后尝试解析。
+    //    旧实现先判命令词，"好，炮二平五" 会被 "好" 命中 accept 而整句丢弃。
+    const cleaned = stripCommandWords(text);
+    if (cleaned) {
+      const parsed = parseChessNotation(game, cleaned);
+      if (parsed && !parsed.error) {
+        proposeMove(parsed, text);
+        return;
+      }
+    }
+
+    // 2) 再判命令词（聆听态下玩家可能想取消/悔棋/闭嘴）
     if (matchCommand(text, CMD.mute)) {
       stopVoiceMode();
       updateAiCurrentStatus('🎙️ 语音已关闭。随时可以点“语音”重新开启。');
@@ -540,24 +660,13 @@ document.addEventListener('DOMContentLoaded', function () {
       return;
     }
 
-    // 2) 不是命令词 -> 当作新棋步候选，重新解析并更新确认卡片
+    // 3) 都不是：按原文本报错（保留"无法解析"/"非法着法"等具体原因）
     proposeFromText(text);
   }
 
   // 解析棋谱并进入确认态（不落子）
   function proposeFromText(text) {
-    if (gamePaused) {
-      setVoiceState('error', '对局已暂停，请先点“继续”');
-      updateAiCurrentStatus('🎙️ 对局已暂停，请先点击“继续”再使用语音');
-      chessVoice.noteFailure();
-      return;
-    }
-    if (gameMode === 'eve') {
-      setVoiceState('error', '机机对战不支持语音');
-      updateAiCurrentStatus('🎙️ 机机对战模式不支持语音操控');
-      return;
-    }
-
+    if (!voiceEnabled) return;
     const result = parseChessNotation(game, text);
     if (result.error) {
       // 解析失败：不落子、不开新一轮窗口，只把错误显示出来并重开本轮窗口
@@ -567,6 +676,23 @@ document.addEventListener('DOMContentLoaded', function () {
       clearPendingMove();
       board.render(game, lastMove);
       chessVoice.armTurn();
+      return;
+    }
+    proposeMove(result, text);
+  }
+
+  // 候选已解析成功：校验阵营与合法性后进入确认态（不落子）
+  function proposeMove(result, text) {
+    if (!voiceEnabled) return;
+    if (gamePaused) {
+      setVoiceState('error', '对局已暂停，请先点“继续”');
+      updateAiCurrentStatus('🎙️ 对局已暂停，请先点击“继续”再使用语音');
+      chessVoice.noteFailure();
+      return;
+    }
+    if (gameMode === 'eve') {
+      setVoiceState('error', '机机对战不支持语音');
+      updateAiCurrentStatus('🎙️ 机机对战模式不支持语音操控');
       return;
     }
 
@@ -644,8 +770,12 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   function clearPendingMove() {
+    const had = !!pendingMove;
     pendingMove = null;
     if (voiceConfirmCard) voiceConfirmCard.classList.add('hide');
+    // 候选高亮不能留在盘面上：它与"已落子"高亮同色同样式，
+    // 患者无法分辨这步到底走没走（说"不对"/关闭语音/暂停都会走到这里）。
+    if (had) board.render(game, lastMove);
   }
 
   // 关闭语音模式：释放麦克风 + 清空候选 + 隐藏浮层
@@ -660,7 +790,8 @@ document.addEventListener('DOMContentLoaded', function () {
   // ---------------- 语音按钮 / 键盘 / 大按钮 ----------------
 
   if (voiceBtn) {
-    voiceBtn.addEventListener('click', async function () {
+    voiceBtn.addEventListener('click', async function (e) {
+      blurIfPointer(e, voiceBtn);
       if (gamePaused) {
         updateAiCurrentStatus('对局已暂停，请先点击“继续”再使用语音');
         return;
@@ -728,6 +859,9 @@ document.addEventListener('DOMContentLoaded', function () {
       setVoiceState('calibrating', '正在校准麦克风…');
       try {
         await chessVoice.startAuto();
+        // 校准期间用户可能已点"语音"关闭：此时麦克风已被释放，
+        // 迟到的 startAuto 完成不得复活浮层、状态与按钮。
+        if (!voiceEnabled) return;
         if (game.turn !== playerSide) {
           // 当前轮到 AI：先静默，等 AI 落子后再由 armVoiceTurn 排窗口
           chessVoice.pause();
@@ -745,8 +879,12 @@ document.addEventListener('DOMContentLoaded', function () {
     });
   }
 
-  if (voiceAcceptBtn) voiceAcceptBtn.addEventListener('click', acceptPendingMove);
-  if (voiceRejectBtn) voiceRejectBtn.addEventListener('click', rejectPendingMove);
+  if (voiceAcceptBtn) {
+    voiceAcceptBtn.addEventListener('click', function (e) { blurIfPointer(e, voiceAcceptBtn); acceptPendingMove(); });
+  }
+  if (voiceRejectBtn) {
+    voiceRejectBtn.addEventListener('click', function (e) { blurIfPointer(e, voiceRejectBtn); rejectPendingMove(); });
+  }
 
   // 键盘快捷键 —— 震颤患者点不准小按钮时，键盘是可靠输入通道
   //   空格 / 回车 : 上下文复用
@@ -767,7 +905,11 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     if (e.key === ' ' || e.key === 'Enter') {
-      e.preventDefault();   // 避免空格滚动页面 / 回车二次触发聚焦按钮
+      // 焦点在按钮/输入框等控件上时不得拦截：否则键盘用户无法用空格/回车激活按钮。
+      // 鼠标点击控制按钮后会让出焦点（见 blurIfPointer），因此语音热键仍然可用。
+      if (isInteractiveTarget(e.target)) return;
+
+      e.preventDefault();   // 避免空格滚动页面
       if (pendingMove) {
         acceptPendingMove();
       } else if (chessVoice) {

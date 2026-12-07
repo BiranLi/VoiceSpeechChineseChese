@@ -93,6 +93,58 @@ runTest('炮不吃子无障碍与吃子隔一子检测', () => {
   assert.ok(!q.isLegalMove(64, 19), '炮无隔子吃敌炮非法');
 });
 
+// 8. 送将非法：走完后自己的帅被黑车将军
+runTest('送将（走完后自己被将军）应被拒绝', () => {
+  // 黑将在 a9(col0)，黑车在 d9(col3)；红帅在 e0(col4)，红方走
+  const game = new Xiangqi('k2r5/9/9/9/9/9/9/9/9/4K4 w - - 0 1');
+  // 帅平到 d0(col3)：与黑车同列且中间无子 -> 送将，必须拒绝
+  assert.strictEqual(game.isLegalMove(85, 84), false, '帅走到黑车所在列应判送将');
+  assert.strictEqual(game.move(85, 84), null, '送将着法不应被执行');
+  // 帅平到 f0(col5)：无子攻击，且不与黑将照面 -> 合法
+  assert.strictEqual(game.isLegalMove(85, 86), true, '帅走到安全列应合法');
+});
+
+// 9. 将帅照面非法：走完后两将同列且中间无子
+runTest('将帅照面（飞将）应被拒绝', () => {
+  // 黑将在 e9(col4)，红帅在 e0(col4)，红相在 e5(col4) 挡住；红方走
+  const game = new Xiangqi('4k4/9/9/9/9/4B4/9/9/9/4K4 w - - 0 1');
+  assert.strictEqual(game.kingsFacing(), false, '初始有相阻挡，不应判照面');
+  // 相飞到 c3(7,2)：离开 e 列 -> 两将照面，必须拒绝
+  assert.strictEqual(game.isLegalMove(49, 65), false, '相离开阻挡列应判将帅照面');
+  // 相飞到 g3(7,6)：同样离开 e 列 -> 拒绝
+  assert.strictEqual(game.isLegalMove(49, 69), false, '相离开阻挡列应判将帅照面');
+});
+
+// 10. 将死判定：被将军且无合法着法
+runTest('in_checkmate 将死判定', () => {
+  // 黑将在 e9(col4) 被红车 h9(col8) 沿第 0 行将军；红兵 e7(2,4) 控制 e8(1,4)
+  const game = new Xiangqi('4k3R/9/4P4/9/9/9/9/9/9/K8 b - - 0 1');
+  assert.strictEqual(game.inCheck('b'), true, '黑将应处于被将军状态');
+  assert.strictEqual(game.hasLegalMove(), false, '黑方应无合法着法');
+  assert.strictEqual(game.in_checkmate(), true, '应判将死');
+  assert.strictEqual(game.in_stalemate(), false, '被将军时不应判困毙');
+});
+
+// 11. 困毙判定：未被将军但无合法着法
+runTest('in_stalemate 困毙判定', () => {
+  // 黑将在 d9(col3)；红兵 e8(1,4) 同时控制 e9(0,4) 与 d8(1,3)；黑将未被将军
+  const game = new Xiangqi('3k5/4P4/9/9/9/9/9/9/9/K8 b - - 0 1');
+  assert.strictEqual(game.inCheck('b'), false, '黑将不应被将军');
+  assert.strictEqual(game.hasLegalMove(), false, '黑方应无合法着法');
+  assert.strictEqual(game.in_stalemate(), true, '应判困毙');
+  assert.strictEqual(game.in_checkmate(), false, '未被将军不应判将死');
+});
+
+// 12. 开局不应误判终局
+runTest('开局不应误判将死或困毙', () => {
+  const game = new Xiangqi();
+  assert.strictEqual(game.inCheck('r'), false, '开局红方不应被将军');
+  assert.strictEqual(game.hasLegalMove(), true, '开局红方应有合法着法');
+  assert.strictEqual(game.in_checkmate(), false, '开局不应判将死');
+  assert.strictEqual(game.in_stalemate(), false, '开局不应判困毙');
+  assert.strictEqual(game.kingsFacing(), false, '开局两将不应照面');
+});
+
 console.log(`\n测试汇总: ${passedTests} / ${totalTests} 通过.`);
 if (passedTests !== totalTests) {
   process.exit(1);

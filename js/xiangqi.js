@@ -109,8 +109,14 @@
     };
   };
 
-  // 校验具体棋子走法规则（别马腿、塞象眼、九宫格界限）
-  Xiangqi.prototype.isLegalMove = function (fromSq, toSq) {
+  // 校验具体棋子的几何走法规则（别马腿、塞象眼、九宫格界限）。
+  // 注意：这里只判断"棋子能不能这样走"，不判断走完后是否送将或将帅照面，
+  //       后者由 isLegalMove 在模拟落子后统一裁决。
+  Xiangqi.prototype._canReach = function (fromSq, toSq) {
+    if (!Number.isInteger(fromSq) || !Number.isInteger(toSq)) return false;
+    if (fromSq < 0 || fromSq >= 90 || toSq < 0 || toSq >= 90) return false;
+    if (fromSq === toSq) return false;
+
     const piece = this.board[fromSq];
     if (!piece) return false;
     
@@ -195,6 +201,80 @@
       default:
         return false;
     }
+  };
+
+  // 找出某方将/帅所在格，没有则返回 -1
+  Xiangqi.prototype._findKing = function (color) {
+    for (let sq = 0; sq < 90; sq++) {
+      const p = this.board[sq];
+      if (p && p.type === 'k' && p.color === color) return sq;
+    }
+    return -1;
+  };
+
+  // 某方是否正被将军（不传 color 时默认当前行动方）
+  Xiangqi.prototype.inCheck = function (color) {
+    const side = color || this.turn;
+    const kingSq = this._findKing(side);
+    if (kingSq < 0) return false;
+    for (let sq = 0; sq < 90; sq++) {
+      const p = this.board[sq];
+      if (p && p.color !== side && this._canReach(sq, kingSq)) return true;
+    }
+    return false;
+  };
+
+  // 将帅照面（飞将）：两将同列且中间没有任何棋子
+  Xiangqi.prototype.kingsFacing = function () {
+    const redKing = this._findKing(RED);
+    const blackKing = this._findKing(BLACK);
+    if (redKing < 0 || blackKing < 0) return false;
+    if (redKing % 9 !== blackKing % 9) return false;
+
+    const col = redKing % 9;
+    const topRow = Math.min(Math.floor(redKing / 9), Math.floor(blackKing / 9));
+    const bottomRow = Math.max(Math.floor(redKing / 9), Math.floor(blackKing / 9));
+    for (let row = topRow + 1; row < bottomRow; row++) {
+      if (this.board[row * 9 + col] !== null) return false;
+    }
+    return true;
+  };
+
+  // 严格合法性：几何规则 + 走完后不送将、不将帅照面
+  Xiangqi.prototype.isLegalMove = function (fromSq, toSq) {
+    if (!this._canReach(fromSq, toSq)) return false;
+
+    const piece = this.board[fromSq];
+    const captured = this.board[toSq];
+    this.board[toSq] = piece;
+    this.board[fromSq] = null;
+    const safe = !this.inCheck(piece.color) && !this.kingsFacing();
+    this.board[fromSq] = piece;
+    this.board[toSq] = captured;
+    return safe;
+  };
+
+  // 当前行动方是否还有合法着法
+  Xiangqi.prototype.hasLegalMove = function () {
+    const side = this.turn;
+    for (let sq = 0; sq < 90; sq++) {
+      const p = this.board[sq];
+      if (!p || p.color !== side) continue;
+      for (let to = 0; to < 90; to++) {
+        if (this.isLegalMove(sq, to)) return true;
+      }
+    }
+    return false;
+  };
+
+  // 将死：被将军且无合法着法
+  Xiangqi.prototype.in_checkmate = function () {
+    return this.inCheck(this.turn) && !this.hasLegalMove();
+  };
+
+  // 困毙：未被将军但无合法着法（中国象棋规则下困毙判负）
+  Xiangqi.prototype.in_stalemate = function () {
+    return !this.inCheck(this.turn) && !this.hasLegalMove();
   };
 
   // 简单的合法落子检测与移动执行

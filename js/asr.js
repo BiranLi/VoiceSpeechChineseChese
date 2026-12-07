@@ -59,6 +59,19 @@
     maxFailures: 3          // 连续识别失败上限，达到后停止循环并交还点击操作
   };
 
+  // ---------------- 超时保护 ----------------
+  // 任何一次"等外部世界"的操作都必须有硬上限，否则语音链路会永久卡死：
+  //   calibMs      —— 麦克风被静音/占用/驱动异常时 onaudioprocess 永不触发
+  //   transcribeMs —— 代理或上游 ASR 不返回时 fetch 永远 pending
+  const TIMEOUT = {
+    calibMs: 3000,          // 底噪校准上限（正常采样只需 noiseCalibMs=1000ms）
+    transcribeMs: 15000     // 单次识别请求上限
+  };
+
+  function formatSeconds(ms) {
+    return String(+(ms / 1000).toFixed(1));
+  }
+
   function ChessVoice(options) {
     options = options || {};
     this.onStatus = options.onStatus || function () {};
@@ -95,6 +108,7 @@
     this._windowTotal = 0;
 
     this.failureCount = 0;    // 连续失败计数（看门狗）
+    this._epoch = 0;          // 会话代次：停止/暂停/重启都会 +1，用于作废在途识别结果
   }
 
   // 浏览器是否支持录音
@@ -122,7 +136,9 @@
 
   // ---------------- 底噪校准 ----------------
 
-  // 采样一段环境底噪，取中位数（对偶发大音量稳健）作为自适应阈值基准
+  // 采样一段环境底噪，取中位数（对偶发大音量稳健）作为自适应阈值基准。
+  // 超时即 reject：麦克风拿不到数据时不能让 startAuto() 永远挂起。
+  // 校准期间若会话已被停止/暂停（代次变化），静默 resolve —— 那不是错误。
   ChessVoice.prototype.calibrate = async function () {
     await this._ensureSession();
     this.mode = 'calibrating';
@@ -130,20 +146,52 @@
 
     const self = this;
     const levels = [];
-    return new Promise(function (resolve) {
+    const epoch = this._epoch;
+    const timeoutMs = TIMEOUT.calibMs;
+    return new Promise(function (resolve, reject) {
       const startedAt = Date.now();
+      let settled = false;
+      let timer = null;
+
+      const finish = function () {
+        if (self.processor) self.processor.onaudioprocess = null;
+        if (timer) { clearTimeout(timer); timer = null; }
+      };
+      const succeed = function () {
+        if (settled) return;
+        settled = true;
+        finish();
+        resolve();
+      };
+      const fail = function (err) {
+        if (settled) return;
+        settled = true;
+        finish();
+        reject(err);
+      };
+
+      if (!self.processor) {
+        fail(new Error('校准失败：麦克风会话未建立'));
+        return;
+      }
+
+      timer = setTimeout(function () {
+        if (epoch !== self._epoch) { succeed(); return; }   // 会话已变：静默结束
+        fail(new Error('校准超时：麦克风在 ' + formatSeconds(timeoutMs) + ' 秒内没有输入数据'));
+      }, timeoutMs);
+
       self.processor.onaudioprocess = function (e) {
+        if (settled) return;
         const rms = self._rms(e.inputBuffer.getChannelData(0));
         levels.push(rms);
         const elapsed = Date.now() - startedAt;
         if (elapsed >= VAD.noiseCalibMs) {
-          self.processor.onaudioprocess = null;
           // 中位数：即使校准期间有几次突发声响也不至于把门限抬得过高
           levels.sort(function (a, b) { return a - b; });
           self.noiseFloor = levels.length ? levels[Math.floor(levels.length / 2)] : 0;
           self.effectiveThreshold = Math.max(VAD.energyFloor, self.noiseFloor * VAD.noiseGain);
           self.onStatus(`🎙️ 麦克风已就绪（环境底噪 ${self.noiseFloor.toFixed(4)}，阈值 ${self.effectiveThreshold.toFixed(4)}）`);
-          resolve();
+          succeed();
         }
       };
     });
@@ -221,11 +269,14 @@
   ChessVoice.prototype.startAuto = async function () {
     if (this.enabled) return;
     this.enabled = true;
+    this._epoch += 1;   // 新会话：作废上一会话遗留的在途识别
     try {
       await this.calibrate();
     } catch (err) {
       this.enabled = false;
-      this.mode = 'off';
+      // 必须释放会话：否则麦克风轨道与 AudioContext 一直占着（浏览器录音红点常亮），
+      // 下次启动还会复用这个半成品会话。
+      this._teardown();
       throw err;
     }
     this.failureCount = 0;
@@ -308,6 +359,7 @@
 
   // 暂停监听（保持会话）—— 供"非玩家回合"或对局暂停时使用
   ChessVoice.prototype.pause = function () {
+    this._epoch += 1;   // 必须在早退之前：识别在途时 mode 已是 'rest'，否则作废不掉
     if (this.mode === 'off' || this.mode === 'rest') return;
     this._clearTimers();
     this._closeWindow();
@@ -391,6 +443,7 @@
     const speechMs = this.speechMs;
     const samples = this.samples;
     const fromConfirm = (this.mode === 'confirm');
+    const epoch = this._epoch;   // 识别期间若会话被停止/暂停，结果必须作废
 
     // 冻结本句：停止 VAD 处理，防止重入
     this.speechActive = false;
@@ -414,10 +467,19 @@
 
     this.onStatus('🔍 识别中…');
     let text = '';
+    let failure = null;
     try {
       text = await this.transcribe(this.encodeWav(samples, SAMPLE_RATE));
     } catch (err) {
-      this.onError((err && err.message) ? err.message : String(err));
+      failure = (err && err.message) ? err.message : String(err);
+    }
+
+    // 识别期间会话已被停止（stopAuto）或暂停（pause）：丢弃结果，
+    // 既不回调 onResult/onCommand，也不重排下一轮 —— 否则关闭语音后 UI 会"复活"。
+    if (!this.enabled || epoch !== this._epoch) return;
+
+    if (failure) {
+      this.onError(failure);
       if (fromConfirm) this.enterConfirm();
       else this.armTurn();
       return;
@@ -442,6 +504,7 @@
   // 释放全部资源
   ChessVoice.prototype._teardown = function () {
     this._clearTimers();
+    this._epoch += 1;   // 作废所有在途识别
     this.mode = 'off';
     if (this.processor) {
       this.processor.disconnect();
@@ -497,18 +560,32 @@
     }
   };
 
-  // 调用本地代理 /api/asr
+  // 调用本地代理 /api/asr（带超时：代理或上游不返回时必须抛错，不能永久挂起）
   ChessVoice.prototype.transcribe = async function (audioBase64) {
-    const resp = await fetch('/api/asr', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ audio_base64: audioBase64, mime: 'audio/wav' })
-    });
-    const data = await resp.json().catch(function () { return {}; });
-    if (!resp.ok || !data.ok) {
-      throw new Error((data && data.error) || ('语音识别失败 (HTTP ' + resp.status + ')'));
+    const controller = new AbortController();
+    const timeoutMs = TIMEOUT.transcribeMs;
+    const timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+    try {
+      const resp = await fetch('/api/asr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ audio_base64: audioBase64, mime: 'audio/wav' }),
+        signal: controller.signal
+      });
+      const data = await resp.json().catch(function () { return {}; });
+      if (!resp.ok || !data.ok) {
+        throw new Error((data && data.error) || ('语音识别失败 (HTTP ' + resp.status + ')'));
+      }
+      return data.text;
+    } catch (err) {
+      // 以 signal 为准而非 err.name：不同浏览器/代理层的 abort 错误形态不一
+      if (controller.signal.aborted) {
+        throw new Error('语音识别超时（' + formatSeconds(timeoutMs) + ' 秒未返回）');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    return data.text;
   };
 
   // Float32 采样 → WAV (16-bit PCM mono) → Base64
@@ -556,5 +633,6 @@
   // 暴露常量供单元测试断言
   global.ChessVoice.VAD = VAD;
   global.ChessVoice.TURN = TURN;
+  global.ChessVoice.TIMEOUT = TIMEOUT;
   global.ChessVoice.CHUNK_MS = CHUNK_MS;
 })(typeof window !== 'undefined' ? window : this);
