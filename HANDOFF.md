@@ -255,6 +255,10 @@ bash test/run_tests.sh
 
 > `test/test_eleeye_wasm_real.js` 是 WASM 引擎 6 层真实算力测试（本地验证用，CI 默认跳过）。
 
+> ⚠️ **Windows 端注意：`test\run_tests.bat` 尚未同步，缺三项** —— ① `test\test_app.js`（app.js 主控回归 30 例）；② 全量 `node --check` 语法检查；③ `test\lint_bat.py`（.bat 解析陷阱静态检查）。
+> 后果：在 Windows 上跑一遍 `test\run_tests.bat` **不会**覆盖 app.js 回归测试，也抓不到"前端文件头被破坏导致整体加载失败"那类语法错误，**不能据此判断"全量通过"**。补齐前以 `bash test/run_tests.sh`（macOS/Linux，9 步）为准。
+> 补齐时须遵守第 3.3 节：该文件必须 `GBK(代码页 936)` + `CRLF` 保存、禁止 `chcp 65001`、不要使用 emoji，改完跑 `python test\lint_bat.py`。
+
 ---
 
 ## 7. 已知限制 & 后续方向
