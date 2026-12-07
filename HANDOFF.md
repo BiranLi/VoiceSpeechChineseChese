@@ -193,6 +193,13 @@ urllib.error.URLError: <urlopen error unknown url type: https>
 | 悔棋 | 悔棋 / 退回 / 反悔 / 撤销 / 撤回 |
 | 关闭语音 | 停 / 安静 / 别听了 / 关闭语音 |
 
+**匹配语义**（`matchCommand`，`b2c0667` 起收紧）：
+- 命中条件为 **整句相等或整句以命令词开头**（`s === w || s.indexOf(w) === 0`）。
+  早期版本用 `indexOf >= 0`（词出现在句中任意位置都算），会把正常棋步误判成命令。
+- **裁决顺序**：先剥掉句首的命令词再解析棋步。因此「好，炮二平五」「走炮二平五」
+  都会解析出候选「炮二平五」；「不是炮二平五」也会给出候选，由确认态兜底
+  （说「不对」即可放弃）。见 `js/app.js` 的 `stripCommandWords()`。
+
 ### 5.5 关键函数索引
 
 | 位置 | 函数 | 说明 |
@@ -237,17 +244,19 @@ const TURN = {
 ## 6. 测试
 
 ```bat
-:: Windows（推荐，不依赖 Git Bash）
+:: Windows（推荐，不依赖 Git Bash；已与 run_tests.sh 同步为 9 步）
 test\run_tests.bat
 
-:: 或手动
-node test\test_xiangqi.js        :: 规则引擎 7 例
-node test\test_worker_parser.js  :: UCCI 解析 3 例
-node test\test_notation.js       :: 记谱解析 26 例
-node test\test_asr_vad.js        :: 语音状态机 / VAD 26 例
-python test\test_server_launch.py :: 服务器启动 + COOP/COEP 2 例
-python test\test_running_server.py :: 运行中服务探针 2 例（未起服务时自动 skip）
-python test\lint_bat.py          :: .bat 解析陷阱静态检查
+:: 9 步内容（两个平台一致）：
+::   [1/9] 全量 JS 语法检查 node --check（防"文件头被破坏却 ALL PASS"）
+::   [2/9] 规则引擎           node test\test_xiangqi.js        12 例
+::   [3/9] UCCI 解析器        node test\test_worker_parser.js   11 例
+::   [4/9] 记谱解析           node test\test_notation.js        26 例
+::   [5/9] 语音状态机 / VAD   node test\test_asr_vad.js         48 例
+::   [6/9] app.js 主控回归    node test\test_app.js             30 例
+::   [7/9] 服务器能力         python test\test_server_launch.py 13 例
+::   [8/9] 运行中服务探针     python test\test_running_server.py 2 例（未起服务自动 skip）
+::   [9/9] .bat 陷阱静态检查  python test\lint_bat.py
 
 :: macOS/Linux
 bash test/run_tests.sh
@@ -255,9 +264,9 @@ bash test/run_tests.sh
 
 > `test/test_eleeye_wasm_real.js` 是 WASM 引擎 6 层真实算力测试（本地验证用，CI 默认跳过）。
 
-> ⚠️ **Windows 端注意：`test\run_tests.bat` 尚未同步，缺三项** —— ① `test\test_app.js`（app.js 主控回归 30 例）；② 全量 `node --check` 语法检查；③ `test\lint_bat.py`（.bat 解析陷阱静态检查）。
-> 后果：在 Windows 上跑一遍 `test\run_tests.bat` **不会**覆盖 app.js 回归测试，也抓不到"前端文件头被破坏导致整体加载失败"那类语法错误，**不能据此判断"全量通过"**。补齐前以 `bash test/run_tests.sh`（macOS/Linux，9 步）为准。
-> 补齐时须遵守第 3.3 节：该文件必须 `GBK(代码页 936)` + `CRLF` 保存、禁止 `chcp 65001`、不要使用 emoji，改完跑 `python test\lint_bat.py`。
+> **Windows 端已知的外观问题**：Node 输出 UTF-8 而控制台代码页是 936，
+> 因此 `[2/9]`~`[6/9]` 的中文用例名会显示为乱码。**计数与 PASS/FAIL 是 ASCII，完全可读**，
+> 不影响判断结果。不要为修这个去加 `chcp 65001`（会破坏批处理解析，见第 3.3 节）。
 
 ---
 
@@ -271,7 +280,7 @@ bash test/run_tests.sh
 5. 人机模式仅支持"语音控制玩家方"；机机对战（EvE）禁用语音。
 6. **无 TTS 语音播报**（有意为之：避免播报声被自己的 VAD 听到形成自激循环）。纯视觉通道。
 7. **无"辅助等级"设置**：静音门限、窗口时长、是否总是确认等目前写死在 `js/asr.js` 顶部常量里，照护者无法在界面上调。
-8. **`server.py` 的 `_post_json` 用 `parsed.path` 发请求**：query string 会被静默丢弃。当前 `DASHSCOPE_NATIVE_URL` 没有查询参数所以**现在没问题**，但若将来该 URL 带上 query（如版本参数），必须改成 `parsed.path + ("?" + parsed.query if parsed.query else "")`。
+8. ~~`server.py` 的 `_post_json` 用 `parsed.path` 发请求，query string 会被静默丢弃~~ **已修复**（`b2c0667`）：现为 `parsed.path + ("?" + parsed.query if parsed.query else "")`，条目保留供追溯，已同时记入第 9 节历史坑表。
 9. **`http.client` 直连不走系统代理**：与 `urllib.request`（自动读 `getproxies()`）不同，`HTTPSConnection` 不经代理。国内直连百炼没问题；但若部署在必须走代理的环境（如企业内网），需要自行加 `set_tunnel` / proxy 逻辑。`import ssl` 的要求不变。
 
 ### 建议的后续方向
@@ -300,33 +309,41 @@ bash test/run_tests.sh
 
 ## 9. 当前验证状态
 
-> 验证基准：`7340de5`（含 `server.py` 改用 `http.client` 直连百炼的清理）。
-> 该改动**不在单元测试覆盖范围内**（服务器测试只测静态服务 + COOP/COEP，不走 ASR 代理），
-> 因此拉取后用真实中文语音重新打通了一遍全链路。
+> 验证基准：`971e3ea`（含 macOS 端 review 修复 `b2c0667` + Windows 端 `run_tests.bat` 补齐同步）。
+> Windows 端已按 `81a1a1a` 的提醒把 `test\run_tests.bat` 补齐为与 `run_tests.sh` 等价的 **9 步**并全量跑通。
 
 | 项目 | 状态 |
 |---|---|
+| Windows `test\run_tests.bat`（9 步） | ✅ 9 项全部通过：语法检查 7 文件 / 规则 12/12 / UCCI 11/11 / 记谱 26/26 / 语音状态机 48/48 / app 回归 30/30 / 服务器 13/13 / 探针 2 skip / lint PASS |
 | 本地服务 (6324) | ✅ HTTP 200，COOP/COEP 头正确；`server.py` 测试 13/13 |
 | `start.bat` 一键启动 | ✅ 无 cmd 解析错误，正确识别解释器 / Key / SSL |
 | 语音 ASR 端到端（真实中文语音） | ✅ 合成"炮二平五"经 `/api/asr` 识别完全正确，`http.client` 路径复核通过 |
-| 记谱解析 | ✅ 26/26 |
-| 规则引擎 / UCCI | ✅ 12/12、11/11 |
-| 语音状态机 / VAD | ✅ 48/48 |
-| `app.js` 主控回归（DOM stub 夹具） | ✅ 30/30 |
 | `.bat` 解析陷阱静态检查 | ✅ 无问题 |
 | Node.js | ✅ v24.19.0（CI 用 Node 20；本项目测试只用 CommonJS，版本无差异） |
 | Python | ✅ 3.8.8（Anaconda，SSL 已修复） |
 
 **上手第一步**：`start.bat` → 开始 → 人机对战 → 开启语音 → 按空格 → 说"炮二平五" → 空格确认 → 再跑一遍 `test\run_tests.bat`。
 
-### 近端 review 结论（`7340de5`，供后续接手者参考）
+### 近端 review 结论（`7340de5` 与 `b2c0667`，供后续接手者参考）
 
-`_post_json` 从 `urllib.request` 改为 `http.client` 直连，**复核通过**，但有两个非阻塞的注意点（已记入第 7 节限制 8/9）：
+**`_post_json` 改用 `http.client` 直连（`7340de5`）**，复核通过，一个注意点（第 7 节限制 9）：
 
-1. **`parsed.path` 会丢弃 query string**。当前 URL 无查询参数，暂无影响；改 `DASHSCOPE_NATIVE_URL` 时务必一并拼上 `parsed.query`。
-2. **`http.client` 不走系统代理**（`urllib.request` 会自动读 `getproxies()`）。国内直连百炼没问题；若将来要在必须走代理的环境跑，需要补 `set_tunnel` 逻辑。
+1. `http.client` 不走系统代理（`urllib.request` 会自动读 `getproxies()`）。国内直连百炼没问题；若将来要在必须走代理的环境跑，需要补 `set_tunnel` 逻辑。
+2. ~~`parsed.path` 会丢弃 query string~~ —— 该坑在 `b2c0667` 已修复（`target = parsed.path + ("?" + parsed.query if parsed.query else "")`）。
+3. 删除 `ForkingMixIn` 的 `try/except ImportError` 防御**是安全的**——已实测 `socketserver.py` 对 `ForkingMixIn` 的守卫就是 `if hasattr(os, "fork"):`，与本项目 `FORKING_SUPPORTED` 的探测条件同源，二者必然共存。
 
-另：删除 `ForkingMixIn` 的 `try/except ImportError` 防御**是安全的**——已实测 `socketserver.py` 对 `ForkingMixIn` 的守卫就是 `if hasattr(os, "fork"):`，与本项目 `FORKING_SUPPORTED` 的探测条件同源，二者必然共存。
+**macOS 端 review 修复（`b2c0667`）已全量验证**，质量很高：语音链路补了会话代次与硬超时、引擎失败路径不再谎报 READY、服务器加了 Origin/Host 守卫与体积上限、`matchCommand` 收紧为整句相等或前缀。
+
+### Windows 端本次补齐记录（对 `81a1a1a` 提醒的响应）
+
+`test\run_tests.bat` 已补齐三项并修一个自埋 bug：
+
+1. 新增 `[1/9]` 全量 `node --check` 语法检查（js\*.js + js\worker\*.js）。
+2. 新增 `[6/9] test\test_app.js`（app.js 主控回归 30 例）。
+3. 新增 `[9/9] test\lint_bat.py`。
+4. **修复失败计数 bug**：原脚本用 `set "FAILED+=1"`，在 cmd 中 `+` 是合法变量名字符，
+   这不是算术运算而是新建了一个叫 `FAILED+` 的变量——**失败数从未真正累加过，任何失败都会被汇总成 ALL PASS**。已全部改为 `set /a FAILED+=1`。
+   （`:step` 子程序里原本就用 `set /a`，所以步骤编号是好的，只有失败计数坏掉，更难察觉。）
 
 ### 已修复的历史坑（勿重犯）
 
@@ -337,3 +354,5 @@ bash test/run_tests.sh
 | 窗口到期后麦克风死锁 | `_closeWindow()` 未把 `mode` 落回 `rest`，`armTurn()` 提前 return。已修 + 加了 2 条回归测试 |
 | 视觉状态与麦克风状态不同步 | `onStateChange` 漏处理 `listening`，导致麦克风已开但界面显示"休息"。患者无法判断能否说话。已修 |
 | 批处理 UTF-8 导致 cmd 解析崩溃 | 见第 3.3 节 |
+| `set "VAR+=1"` 不是算术运算 | cmd 中 `+` 是合法变量名字符，`set "FAILED+=1"` 新建的是名为 `FAILED+` 的变量，失败数永远不涨、任何失败都汇总成 ALL PASS。必须写 `set /a VAR+=1` |
+| `parsed.path` 丢弃 query string | `http.client` 直连时只传 `parsed.path`，URL 若带查询参数会被静默丢弃。已修为 `parsed.path + ("?" + parsed.query if parsed.query else "")` |
